@@ -410,8 +410,8 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
     if (/^[\s]*[=+\-@\t\r\n]/.test(s)) s = "'" + s;
     return '"' + s.replace(/"/g, '""') + '"';
   }
-  function csv(records) {
-    const keys = Object.keys(fields).filter((k) => k !== "name");
+  function csvHeaders() {
+    const keys = Object.keys(fields);
     const headers = ["表单版本", "CRF版本", "访视", "记录状态", "创建时间", "更新时间", ...keys.map((k) => fields[k])];
     Object.keys(definitions).forEach((k) => {
       definitions[k].questions.forEach((_, i) => headers.push("".concat(k.toUpperCase(), "_").concat(i + 1, "_原始选择"), "".concat(k.toUpperCase(), "_").concat(i + 1, "_得分")));
@@ -423,7 +423,11 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
       d.items.forEach((_, i) => headers.push("".concat(prefix, "_").concat(i + 1, "_原始选择"), "".concat(prefix, "_").concat(i + 1, "_得分")));
       headers.push("".concat(prefix, "_缺项数"));
     });
-    headers.push("HAMA精神性焦虑分", "HAMA躯体性焦虑分", "SDS第19题提示临床评估", "HAMD24第3项提示临床评估");
+    headers.push("HAMA精神性焦虑分", "HAMA躯体性焦虑分", "SDS第19题提示临床评估", "HAMD24第3项提示临床评估", "记录ID", "数据结构版本", "完整记录JSON");
+    return headers;
+  }
+  function csv(records) {
+    const keys = Object.keys(fields), headers = csvHeaders();
     const rows = records.map((r) => {
       var _a, _b;
       const computed = syncClinicianScores({ ...r });
@@ -442,6 +446,7 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
       });
       const hama = clinicianScore("hama", r);
       row.push(hama.psychic, hama.somatic, ["B", "C", "D"].includes(r.sds.answers[18]) ? "是" : "否", ((_b = clinicianItemScore("hamd", 2, (_a = r.hamdItems) == null ? void 0 : _a.answers[2])) != null ? _b : 0) > 0 ? "是" : "否");
+      row.push(r.id, r.schemaVersion, JSON.stringify(r));
       return row;
     });
     return "\uFEFF" + [headers, ...rows].map((row) => row.map(csvCell).join(",")).join("\r\n");
@@ -524,6 +529,174 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
         return { index, id: typeof (raw == null ? void 0 : raw.id) === "string" ? raw.id : "", subjectId: typeof (raw == null ? void 0 : raw.subjectId) === "string" ? raw.subjectId : "", error: error.message };
       }
     });
+  }
+  function parseCsv(text) {
+    text = String(text).replace(/^\uFEFF/, "");
+    const rows = [];
+    let row = [], cell = "", quoted = false, closed = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (quoted) {
+        if (ch === '"') {
+          if (text[i + 1] === '"') {
+            cell += '"';
+            i++;
+          } else {
+            quoted = false;
+            closed = true;
+          }
+        } else cell += ch;
+      } else if (ch === '"') {
+        if (cell || closed) throw new Error("CSV 引号格式不正确，请使用原始 UTF-8 CSV 文件");
+        quoted = true;
+      } else if (ch === ",") {
+        row.push(cell);
+        cell = "";
+        closed = false;
+      } else if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && text[i + 1] === "\n") i++;
+        row.push(cell);
+        rows.push(row);
+        row = [];
+        cell = "";
+        closed = false;
+      } else {
+        if (closed) throw new Error("CSV 引号后存在多余内容");
+        cell += ch;
+      }
+    }
+    if (quoted) throw new Error("CSV 引号未闭合，文件可能不完整");
+    if (cell || row.length || closed) {
+      row.push(cell);
+      rows.push(row);
+    }
+    const nonempty = rows.filter((values) => values.some((value) => value !== ""));
+    if (!nonempty.length) throw new Error("CSV 文件为空");
+    const headers = nonempty.shift();
+    if (headers.some((h) => !h) || new Set(headers).size !== headers.length) throw new Error("CSV 表头为空或重复，无法可靠映射");
+    if (!headers.includes("研究编号")) throw new Error("CSV 缺少“研究编号”列；请使用本表单导出的原始 CSV");
+    return nonempty.map((values, index) => values.length !== headers.length ? { index, error: "CSV 列数与表头不一致，请检查分隔符或文件是否完整" } : { index, row: headers.reduce((result, key, i) => {
+      result[key] = values[i];
+      return result;
+    }, /* @__PURE__ */ Object.create(null)) });
+  }
+  function tableRecord(row, format) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("该行不是有效的表格记录");
+    safeData(row);
+    const has = (key) => Object.prototype.hasOwnProperty.call(row, key);
+    const cell = (key) => {
+      if (!has(key) || row[key] === null) return "";
+      if (!["string", "number", "boolean"].includes(typeof row[key]) || typeof row[key] === "number" && !Number.isFinite(row[key])) throw new Error("“" + key + "”不是有效的单元格值");
+      return String(row[key]);
+    };
+    const subjectId = cell("研究编号");
+    if (!has("表单版本") && !Object.keys(row).some((k) => /^(SAS|SDS|ICSI|ICPI|HAMA|HAMD24)_\d+_原始选择$/.test(k))) throw new Error("没有识别到本表单的版本或量表原始选择列");
+    let original = null;
+    if (cell("完整记录JSON")) {
+      try {
+        original = validateImport(backupEnvelope([JSON.parse(cell("完整记录JSON"))]))[0];
+      } catch (error) {
+        throw new Error("CSV 中的完整记录无效：" + error.message);
+      }
+    }
+    if (!subjectId.trim() && !original && !cell("记录ID").trim()) throw new Error("缺少研究编号和记录 ID，无法可靠识别 CSV 患者");
+    const r = original ? cloneData(original) : createRecord(subjectId), warnings = [];
+    const read = (header, previous) => {
+      if (!has(header)) return original ? cloneData(previous) : "";
+      const value = cell(header), text = Array.isArray(previous) ? previous.join("；") : String(previous != null ? previous : "");
+      const protectedText = /^[\s]*[=+\-@\t\r\n]/.test(text) ? "'" + text : text;
+      if (original && (value === protectedText || typeof row[header] === "number" && text.trim() !== "" && Number(text) === row[header])) return cloneData(previous);
+      return value;
+    };
+    if (has("记录ID") && cell("记录ID")) {
+      const id = read("记录ID", (original == null ? void 0 : original.id) || "");
+      if (original && id !== original.id) throw new Error("记录 ID 与完整记录不一致，请核对文件");
+      r.id = id;
+    } else if (!original) warnings.push("原文件没有内部记录 ID，已创建新 ID；重复患者仍按研究编号核对");
+    if (has("数据结构版本") && ![1, 2].includes(Number(cell("数据结构版本")))) throw new Error("CSV 数据结构版本不支持");
+    const metadata = { formVersion: "表单版本", sourceVersion: "CRF版本", visit: "访视", createdAt: "创建时间", updatedAt: "更新时间" };
+    Object.entries(metadata).forEach(([key, header]) => {
+      r[key] = read(header, r[key]);
+    });
+    Object.entries(fields).forEach(([key, header]) => {
+      const value = read(header, r[key]);
+      r[key] = ["painSites", "associated"].includes(key) ? Array.isArray(value) ? value : value === "" ? [] : value.split("；") : value;
+    });
+    if (!r.name) warnings.push("原文件没有姓名，恢复后姓名留空；如本地已有该患者，建议选择合并保留姓名");
+    const omitted = csvHeaders().filter((header) => !has(header));
+    if (omitted.length) warnings.push("缺少 " + omitted.length + " 列，相关内容保留为空或待核查：" + omitted.join("、"));
+    if (r.date && !/^\d{4}-\d{2}-\d{2}$/.test(r.date)) warnings.push("评估日期格式不是 YYYY-MM-DD，请核对日期");
+    const checks = [];
+    function check(header, expected) {
+      if (!has(header) || cell(header).trim() === "") return;
+      const original2 = Number(cell(header));
+      if (expected === null || !Number.isFinite(original2) || Math.abs(original2 - expected) > 1e-9) checks.push(header);
+    }
+    Object.entries(definitions).forEach(([key, d]) => {
+      const prefix = key.toUpperCase();
+      r[key] = { ...r[key], answers: d.questions.map((_, i) => read(prefix + "_" + (i + 1) + "_原始选择", r[key].answers[i])), note: read(prefix + "_缺项说明", r[key].note) };
+      r[key].answers.forEach((a, i) => {
+        if (a !== "" && !missingCodes.includes(a) && itemScore(key, i, a) === null) throw new Error(prefix + " 第 " + (i + 1) + " 题原始选择无效；不能把得分当作原始答案");
+        check(prefix + "_" + (i + 1) + "_得分", itemScore(key, i, a));
+      });
+      const s = score(key, r[key].answers);
+      check(prefix + "_总分", s.total);
+      check(prefix + "_缺项数", s.missing);
+      if (d.reverse) check(prefix + "_标准分", s.standard);
+    });
+    Object.entries(clinicianDefinitions).forEach(([key, d]) => {
+      const prefix = key === "hamd" ? "HAMD24" : "HAMA";
+      const headers = d.items.map((_, i) => prefix + "_" + (i + 1) + "_原始选择");
+      r[key + "Items"] = { ...r[key + "Items"], answers: headers.map((header, i) => read(header, r[key + "Items"].answers[i])) };
+      r[key + "Items"].answers.forEach((a, i) => {
+        if (a !== "" && a !== "M" && clinicianItemScore(key, i, a) === null) throw new Error(prefix + " 第 " + (i + 1) + " 项原始选择无效");
+        check(prefix + "_" + (i + 1) + "_得分", clinicianItemScore(key, i, a));
+      });
+      if (!headers.some(has) && r[key] !== "" && r[key === "hama" ? "legacyHamaTotal" : "legacyHamdTotal"] === "") r[key === "hama" ? "legacyHamaTotal" : "legacyHamdTotal"] = r[key];
+      const s = clinicianScore(key, r);
+      check(fields[key], s.total);
+      check(prefix + "_缺项数", s.missing);
+      if (key === "hama") {
+        check("HAMA精神性焦虑分", s.psychic);
+        check("HAMA躯体性焦虑分", s.somatic);
+      }
+    });
+    if (checks.length) warnings.push("以下导出评分与原始答案不一致或缺少可计算答案，表单按原始答案重新计分；原值完整保留：" + checks.join("、"));
+    const known = new Set(csvHeaders());
+    const extra = Object.keys(row).filter((key) => !known.has(key));
+    if (extra.length) warnings.push("额外列未映射到表单，已完整保存在恢复来源：" + extra.join("、"));
+    if (!original && Object.values(row).some((value) => typeof value === "string" && /^'[\s]*[=+\-@\t\r\n]/.test(value))) warnings.push("部分文本含 CSV 公式防护单引号，已保留原值，请核对");
+    syncClinicianScores(r);
+    r.status = original ? read("记录状态", r.status) : "draft";
+    const record = validateImport(backupEnvelope([r]))[0];
+    if (!original || JSON.stringify(record) !== JSON.stringify(original) || extra.length) {
+      if (original) warnings.push("表格列与附带的完整记录存在差异，已按表格列恢复并保留原记录，请核对");
+      const columns = cloneData(row);
+      if (original) delete columns["完整记录JSON"];
+      record.status = "draft";
+      record.importSource = { format, restoredAt: (/* @__PURE__ */ new Date()).toISOString(), columns, warnings, ...original ? { originalRecord: original } : {} };
+    }
+    return { record, warnings };
+  }
+  function inspectImport(text, format = "json") {
+    const data = format === "csv" ? null : JSON.parse(String(text).replace(/^\uFEFF/, ""));
+    if (format !== "csv" && data && !Array.isArray(data) && data.app === "icbps-baseline") return { format: "backup", entries: inspectBackup(data) };
+    let rows;
+    if (format === "csv") rows = parseCsv(text);
+    else if (Array.isArray(data)) rows = data.map((row, index) => ({ index, row }));
+    else if (data && typeof data === "object" && Object.prototype.hasOwnProperty.call(data, "研究编号")) rows = [{ index: 0, row: data }];
+    else throw new Error("未识别文件结构：请选择本表单的 JSON 备份、原始 CSV，或由该 CSV 转换的 JSON");
+    if (rows.length > 5e3) throw new Error("一次最多恢复 5000 条记录，请分批导入");
+    const sourceFormat = format === "csv" ? "csv" : "table-json";
+    return { format: sourceFormat, entries: rows.map((entry) => {
+      var _a;
+      if (entry.error) return entry;
+      try {
+        return { index: entry.index, ...tableRecord(entry.row, sourceFormat) };
+      } catch (error) {
+        return { index: entry.index, subjectId: typeof ((_a = entry.row) == null ? void 0 : _a["研究编号"]) === "string" ? entry.row["研究编号"] : "", error: error.message };
+      }
+    }) };
   }
   function matches(a, b) {
     return a.id === b.id || Boolean(a.subjectId.trim() && a.subjectId.trim() === b.subjectId.trim());
@@ -622,9 +795,17 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
       appliedIds.push(result.id);
       details.push({ index: entry.index, label, status: choice === "merge" ? "merged" : "overwritten", conflicts: mergedData.conflicts });
     }
+    const warningByIndex = new Map(entries.map((e) => {
+      var _a2, _b2;
+      return [e.index, e.warnings || ((_b2 = (_a2 = e.record) == null ? void 0 : _a2.importSource) == null ? void 0 : _b2.warnings)];
+    }));
+    details.forEach((e) => {
+      const warnings = warningByIndex.get(e.index);
+      if (Array.isArray(warnings)) e.warnings = warnings.filter((w) => typeof w === "string");
+    });
     return { records, appliedIds, total: entries.length, success: added + overwritten + merged, added, overwritten, merged, duplicates, skipped, failed, details };
   }
-  return { definitions, clinicianDefinitions, clinicianOptions, clinicianItemScore, clinicianScore, syncClinicianScores, syndromes, fields, frequency, missingCodes, options, itemScore, score, createRecord, localDate, errors, hasMissing, csv, csvCell, validateImport, backupEnvelope, inspectBackup, previewImport, applyImport };
+  return { definitions, clinicianDefinitions, clinicianOptions, clinicianItemScore, clinicianScore, syncClinicianScores, syndromes, fields, frequency, missingCodes, options, itemScore, score, createRecord, localDate, errors, hasMissing, csv, csvCell, validateImport, backupEnvelope, inspectBackup, inspectImport, parseCsv, previewImport, applyImport };
 });
 
 </script>
@@ -783,7 +964,7 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
     return '<div class="note '.concat(cls, '">').concat(ico("info"), "<div>").concat(text, "</div></div>");
   }
   function basicPage() {
-    return '<section class="card">'.concat(head("基本资料", "请根据本次访谈及原始资料填写。", "user", "01 / 08"), '\n      <div class="form-grid">\n        ').concat(field("研究编号", "subjectId", input("subjectId", "text", "例如 IC-001", 'maxlength="40"'), "用于关联同一患者的研究资料", true), "\n        ").concat(field("评估日期", "date", input("date", "date"), "", true), "\n        ").concat(field("患者姓名", "name", input("name", "text", "请输入患者姓名", 'maxlength="60"'), "", true), "\n        ").concat(field("性别", "sex", radios("sex", ["男", "女"]), "", true), "\n        ").concat(field("年龄", "age", '<div class="unit-input">'.concat(input("age", "number", "请输入周岁", 'min="0" max="120" step="1" inputmode="numeric"'), "<span>岁</span></div>"), "方案入组年龄为 18～70 岁，超出范围请核查", true), "\n        ").concat(field("记录者", "collector", input("collector", "text", "请输入记录者姓名", 'maxlength="60"'), "", true), "\n        ").concat(field("评估方式", "mode", select("mode", ["门诊", "线上", "混合"]), "", true), "\n        ").concat(field("资料来源", "source", select("source", ["当次访谈", "门诊病历", "住院病历", "当次访谈及病历", "其他（见核对页备注）"])), '\n      </div>\n      <div id="age-note">').concat(current.age !== "" && (Number(current.age) < 18 || Number(current.age) > 70) ? note("当前年龄超出方案 18～70 岁范围，请核查。此处仅作记录，不自动判定入组资格。", "warning") : "", '</div>\n      <div class="card-bottom">').concat(ico("lock"), " 姓名仅保存在当前浏览器；CSV 导出默认不含姓名。</div>\n    </section>");
+    return '<section class="card">'.concat(head("基本资料", "请根据本次访谈及原始资料填写。", "user", "01 / 08"), '\n      <div class="form-grid">\n        ').concat(field("研究编号", "subjectId", input("subjectId", "text", "例如 IC-001", 'maxlength="40"'), "跨设备时同一患者保持相同编号，不同患者使用不同编号", true), "\n        ").concat(field("评估日期", "date", input("date", "date"), "", true), "\n        ").concat(field("患者姓名", "name", input("name", "text", "请输入患者姓名", 'maxlength="60"'), "", true), "\n        ").concat(field("性别", "sex", radios("sex", ["男", "女"]), "", true), "\n        ").concat(field("年龄", "age", '<div class="unit-input">'.concat(input("age", "number", "请输入周岁", 'min="0" max="120" step="1" inputmode="numeric"'), "<span>岁</span></div>"), "方案入组年龄为 18～70 岁，超出范围请核查", true), "\n        ").concat(field("记录者", "collector", input("collector", "text", "请输入记录者姓名", 'maxlength="60"'), "", true), "\n        ").concat(field("评估方式", "mode", select("mode", ["门诊", "线上", "混合"]), "", true), "\n        ").concat(field("资料来源", "source", select("source", ["当次访谈", "门诊病历", "住院病历", "当次访谈及病历", "其他（见核对页备注）"])), '\n      </div>\n      <div id="age-note">').concat(current.age !== "" && (Number(current.age) < 18 || Number(current.age) > 70) ? note("当前年龄超出方案 18～70 岁范围，请核查。此处仅作记录，不自动判定入组资格。", "warning") : "", '</div>\n      <div class="card-bottom">').concat(ico("lock"), " 资料保存在当前浏览器；导出的 CSV 同步文件包含姓名和完整记录。</div>\n    </section>");
   }
   function symptomsPage() {
     return '<section class="card">'.concat(head("诊断依据与主要症状", "参照 CRF A02，记录初次入组时的实际症状。", "clipboard", "02 / 08"), '\n      <div class="form-grid">\n        ').concat(field("与膀胱相关的疼痛、压迫或不适", "bladderDiscomfort", radios("bladderDiscomfort", ["有", "无", "不详"]), "", true, "full"), "\n        ").concat(field("症状持续至少 6 周", "duration6Weeks", radios("duration6Weeks", ["是", "否", "不详"]), "", true, "full"), "\n        ").concat(field("疼痛部位", "painSites", checks("painSites", ["耻骨上／小腹", "会阴", "尿道", "其他"]), "可多选", current.bladderDiscomfort === "有", "full"), "\n        ").concat(current.painSites.includes("其他") ? field("其他疼痛部位", "painSiteOther", input("painSiteOther", "text", "请填写部位"), "", true, "full") : "", "\n        ").concat(field("伴随症状", "associated", checks("associated", ["尿频", "尿急", "夜尿", "其他", "无", "不详"]), "可多选；无、不详与其他选项互斥", true, "full"), "\n        ").concat(current.associated.includes("其他") ? field("其他伴随症状", "associatedOther", input("associatedOther", "text", "请填写其他症状"), "", true, "full") : "", "\n        ").concat(field("充盈时疼痛加重", "fillingWorse", radios("fillingWorse", ["是", "否", "不详"]), "", true), "\n        ").concat(field("排尿后减轻", "voidingRelief", radios("voidingRelief", ["是", "否", "不详"]), "", true), "\n        ").concat(field("主要诊断依据及鉴别结果", "diagnosisBasis", textArea("diagnosisBasis", "记录诊断依据、检查结果，以及对感染或其他明确病因的鉴别情况。"), "", true, "full"), "\n        ").concat(field("基线症状补充", "symptomNotes", textArea("symptomNotes", "可补充症状特点、出现时间、频率及对生活的影响。"), "", false, "full"), "\n      </div></section>");
@@ -940,13 +1121,13 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
     toast("备份已导出，包含姓名及全部原始答案，请妥善保管");
   }
   function exportCSV(all = false) {
-    const data = all ? [...records.filter((r) => r.id !== current.id), ...records.some((r) => r.id === current.id) ? [current] : []] : [current];
+    const data = all ? [...records.filter((r) => r.id !== current.id), ...dirty || records.some((r) => r.id === current.id) ? [current] : []] : [current];
     if (!data.length) {
       toast("暂无已保存的患者记录");
       return;
     }
     download(C.csv(data), "初诊采集_".concat(all ? "全部患者" : current.subjectId.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]/g, "_"), "_").concat(C.localDate(), ".csv"), "text/csv;charset=utf-8");
-    toast("CSV 已导出（不含姓名；自由文本仍需核查身份信息）");
+    toast("CSV 同步文件已导出，包含姓名和完整记录，可在其他设备导入");
   }
   function complete() {
     const errs = allErrors();
@@ -968,7 +1149,7 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
     toast("本次初诊采集已完成，并保存到当前浏览器");
   }
   function manager() {
-    modal.innerHTML = '<div class="modal-head"><div><span class="eyebrow">PATIENT RECORDS</span><h2>患者记录</h2><p>仅显示当前浏览器中保存的记录</p></div><button class="icon-button" data-action="close" aria-label="关闭">'.concat(ico("close"), "</button></div>\n      ").concat(loadFailure ? note("旧存储读取失败。请先下载原始存储文件保存副本，再尝试导入有效备份。", "warning") + '<button class="button secondary" data-action="raw-backup">下载原始存储文件</button>' : "", '\n      <div class="manager-toolbar"><div class="search-input">').concat(ico("search"), '<input id="record-search" placeholder="搜索姓名或研究编号" aria-label="搜索患者"></div><button class="button primary small" data-action="new-modal">').concat(ico("plus"), ' 新建患者</button></div>\n      <div id="import-panel" aria-live="polite">').concat(importPanel(), '</div><div id="record-list" class="record-list"></div><div class="data-tools"><h3>导出与备份</h3><div><button class="button secondary small" data-action="export-all">').concat(ico("download"), ' 全部 CSV</button><button class="button secondary small" data-action="backup">').concat(ico("save"), ' 全部 JSON 备份</button><button class="button secondary small" data-action="backup-current">本例 JSON 备份</button><label class="button secondary small import-button">导入 JSON<input type="file" id="import-file" accept=".json,application/json" ').concat(readingImport ? "disabled" : "", "></label></div><p>CSV 不含姓名，保留研究编号、原始答案及得分。JSON 备份包含姓名和完整记录。自由文本中的身份信息不会自动去除。</p><p>导入前预览；重复编号或 ID 可逐条选择跳过、覆盖或合并，确认后才写入。覆盖和合并均保留两份原记录的导入历史，随 JSON 备份导出。</p></div>");
+    modal.innerHTML = '<div class="modal-head"><div><span class="eyebrow">PATIENT RECORDS</span><h2>患者记录</h2><p>仅显示当前浏览器中保存的记录</p></div><button class="icon-button" data-action="close" aria-label="关闭">'.concat(ico("close"), "</button></div>\n      ").concat(loadFailure ? note("旧存储读取失败。请先下载原始存储文件保存副本，再尝试导入有效备份。", "warning") + '<button class="button secondary" data-action="raw-backup">下载原始存储文件</button>' : "", '\n      <div class="manager-toolbar"><div class="search-input">').concat(ico("search"), '<input id="record-search" placeholder="搜索姓名或研究编号" aria-label="搜索患者"></div><button class="button primary small" data-action="new-modal">').concat(ico("plus"), ' 新建患者</button></div>\n      <div id="import-panel" aria-live="polite">').concat(importPanel(), '</div><div id="record-list" class="record-list"></div><div class="data-tools"><h3>导出与备份</h3><div><button class="button secondary small" data-action="export-all">').concat(ico("download"), ' 全部 CSV</button><button class="button secondary small" data-action="backup">').concat(ico("save"), ' 全部 JSON 备份</button><button class="button secondary small" data-action="backup-current">本例 JSON 备份</button><label class="button secondary small import-button">导入 CSV / JSON<input type="file" id="import-file" accept=".json,.csv,application/json,text/csv" ').concat(readingImport ? "disabled" : "", "></label></div><p>CSV 同步文件包含姓名、记录 ID、原始答案及完整记录，可在其他设备直接导入。JSON 备份同样保留完整记录。</p><p>支持直接导入 CSV、JSON 备份及由旧 CSV 转换的 JSON。导入前预览；重复编号或 ID 可逐条选择跳过、覆盖或合并，确认后才写入。覆盖和合并均保留两份原记录的导入历史，随 CSV 或 JSON 备份导出。</p></div>");
     renderRecordList("");
     if (!modal.open) modal.showModal();
   }
@@ -976,21 +1157,37 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
     const filtered = [...records].sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))).filter((r) => "".concat(r.name, " ").concat(r.subjectId).toLowerCase().includes(query.toLowerCase()));
     document.querySelector("#record-list").innerHTML = filtered.length ? filtered.map((r) => '<div class="record-row"><span class="record-avatar">'.concat(ico("user"), '</span><button class="record-open" data-action="open" data-id="').concat(esc(r.id), '"><strong>').concat(esc(r.name || "未填写姓名"), " <span>").concat(esc(r.subjectId), "</span></strong><small>").concat(esc(r.date), " · ").concat(esc(r.sex || "性别待填"), " · ").concat(r.age === "" ? "年龄待填" : esc(r.age) + " 岁", '</small></button><span class="status-pill ').concat(r.status !== "draft" ? "completed" : "", '">').concat(statusLabel(r.status), '</span><button class="icon-button delete-button" data-action="delete" data-id="').concat(esc(r.id), '" aria-label="删除 ').concat(esc(r.subjectId), '">').concat(ico("trash"), "</button></div>")).join("") : '<div class="empty-records">'.concat(ico("folder"), "<strong>").concat(query ? "没有找到匹配的患者" : "还没有患者记录", "</strong><p>").concat(query ? "尝试其他姓名或编号" : "填写后会自动保存在这里", "</p></div>");
   }
+  function importWarnings(entry) {
+    var _a, _b;
+    const warnings = entry.warnings || ((_b = (_a = entry.record) == null ? void 0 : _a.importSource) == null ? void 0 : _b.warnings) || [];
+    if (!Array.isArray(warnings) || !warnings.length) return "";
+    return '<details class="import-warnings"><summary>恢复提示（' + warnings.length + " 项）</summary>" + warnings.filter((w) => typeof w === "string").map((w) => "<p>" + esc(w) + "</p>").join("") + "</details>";
+  }
   function importPanel() {
-    if (readingImport && !pendingImport && !lastImportResult) return '<section class="import-review" role="status">正在读取并核查备份，请稍候…</section>';
+    if (readingImport && !pendingImport && !lastImportResult) return '<section class="import-review" role="status">正在读取并核查文件，请稍候…</section>';
     if (pendingImport) {
       const p = pendingImport, duplicateCount = p.preview.filter((e) => e.duplicate).length, failed = p.preview.filter((e) => e.error).length;
-      return '<section class="import-review"><h3>导入预览：'.concat(esc(p.name), "</h3><p>共 ").concat(p.entries.length, " 条，重复 ").concat(duplicateCount, " 条，校验失败 ").concat(failed, ' 条。请选择处理方式后确认；取消不会改动本地记录。</p><p>合并仅补充空白，已填且不同的值沿用本地；零分和“未评”不视为空白。两份原始内容会保存在导入历史中，避免不同日期的评估被混淆。</p><div class="import-entry-list">').concat(p.preview.map((e) => {
+      const tableNotice = p.format !== "backup" ? note("正在从 CSV 数据恢复。新版 CSV 可同步完整记录。旧文件缺失的姓名将留空、内部 ID 将重新生成；如本地已有该患者，建议合并保留姓名。量表仅依据原始答案恢复，并沿用原计分规则。请查看逐条恢复提示后确认。", "warning") : "";
+      const rows = p.preview.map((e) => {
         var _a, _b;
-        return '<div class="import-entry"><div><strong>第 '.concat(e.index + 1, " 条 · ").concat(esc(((_a = e.record) == null ? void 0 : _a.subjectId) || e.subjectId || "编号未填"), " ").concat(esc(((_b = e.record) == null ? void 0 : _b.name) || ""), "</strong><small>").concat(e.error ? esc(e.error) : e.matches.length > 1 ? "ID 与编号分别匹配不同患者，无法自动处理" : e.duplicate ? "重复记录：" + esc(e.matches.map((r2) => r2.subjectId || r2.id).join("、")) : "新记录，将完整导入", "</small></div>").concat(!e.error && e.duplicate && e.matches.length === 1 ? '<select aria-label="第'.concat(e.index + 1, '条重复记录处理方式" data-import-choice="').concat(e.index, '"><option value="skip">跳过：保留本地</option><option value="overwrite">覆盖：使用导入内容，保留原记录历史</option><option value="merge">合并：仅补充空白，保留冲突历史</option></select>') : "", "</div>");
-      }).join(""), '</div><div class="import-actions"><button class="button secondary small" data-action="cancel-import">取消</button><button class="button primary small" data-action="confirm-import">确认导入</button></div></section>');
+        const label = ((_a = e.record) == null ? void 0 : _a.subjectId) || e.subjectId || "编号未填";
+        const message = e.error ? e.error : e.matches.length > 1 ? "ID 与编号分别匹配不同患者，无法自动处理" : e.duplicate ? "重复记录：" + e.matches.map((r2) => r2.subjectId || r2.id).join("、") : "新记录，将导入文件中可恢复的内容";
+        const choice = !e.error && e.duplicate && e.matches.length === 1 ? '<select aria-label="第' + (e.index + 1) + '条重复记录处理方式" data-import-choice="' + e.index + '"><option value="skip">跳过：保留本地</option><option value="overwrite">覆盖：使用导入内容，保留原记录历史</option><option value="merge">合并：仅补充空白，保留冲突历史</option></select>' : "";
+        return '<div class="import-entry"><div><strong>第 ' + (e.index + 1) + " 条 · " + esc(label) + " " + esc(((_b = e.record) == null ? void 0 : _b.name) || "") + "</strong><small>" + esc(message) + "</small>" + importWarnings(e) + "</div>" + choice + "</div>";
+      }).join("");
+      return '<section class="import-review"><h3>导入预览：' + esc(p.name) + "</h3><p>共 " + p.entries.length + " 条，重复 " + duplicateCount + " 条，校验失败 " + failed + " 条。请选择处理方式后确认；取消不会改动本地记录。</p>" + tableNotice + '<p>合并仅补充空白，已填且不同的值沿用本地；零分和“未评”不视为空白。两份原始内容会保存在导入历史中，避免不同日期的评估被混淆。</p><div class="import-entry-list">' + rows + '</div><div class="import-actions"><button class="button secondary small" data-action="cancel-import">取消</button><button class="button primary small" data-action="confirm-import">确认导入</button></div></section>';
     }
     if (!lastImportResult) return "";
     const r = lastImportResult, labels = { added: "新增", overwritten: "已覆盖", merged: "已合并", skipped: "已跳过", failed: "失败" };
-    return '<section class="import-result" role="status"><h3>导入结果：'.concat(esc(r.name), "</h3><p>成功 ").concat(r.success, " 条（新增 ").concat(r.added, "、覆盖 ").concat(r.overwritten, "、合并 ").concat(r.merged, "）；重复 ").concat(r.duplicates, " 条；跳过 ").concat(r.skipped, " 条；失败 ").concat(r.failed, " 条。</p>").concat(r.error ? '<p class="import-failure">'.concat(esc(r.error), "</p>") : "", "<details ").concat(r.failed ? "open" : "", "><summary>查看逐条结果及原因</summary>").concat(r.details.map((e) => {
+    const hasWarnings = r.details.some((e) => {
       var _a;
-      return "<p>第 ".concat(e.index + 1, " 条 · ").concat(esc(e.label), "：").concat(labels[e.status]).concat(e.reason ? " — " + esc(e.reason) : "").concat(((_a = e.conflicts) == null ? void 0 : _a.length) ? "；保留本地值的冲突字段：".concat(esc(e.conflicts.join("、")), "（两份原值已存入历史）") : "", "</p>");
-    }).join(""), "</details></section>");
+      return (_a = e.warnings) == null ? void 0 : _a.length;
+    });
+    const details = r.details.map((e) => {
+      var _a;
+      return "<div><p>第 " + (e.index + 1) + " 条 · " + esc(e.label) + "：" + labels[e.status] + (e.reason ? " — " + esc(e.reason) : "") + (((_a = e.conflicts) == null ? void 0 : _a.length) ? "；保留本地值的冲突字段：" + esc(e.conflicts.join("、")) + "（两份原值已存入历史）" : "") + "</p>" + importWarnings(e) + "</div>";
+    }).join("");
+    return '<section class="import-result" role="status"><h3>导入结果：' + esc(r.name) + "</h3><p>成功 " + r.success + " 条（新增 " + r.added + "、覆盖 " + r.overwritten + "、合并 " + r.merged + "）；重复 " + r.duplicates + " 条；跳过 " + r.skipped + " 条；失败 " + r.failed + " 条。</p>" + (hasWarnings ? "<p>部分恢复内容需要核对，请查看下方恢复提示。建议补齐后导出 CSV 或 JSON 备份。</p>" : "") + (r.error ? '<p class="import-failure">' + esc(r.error) + "</p>" : "") + "<details " + (r.failed || hasWarnings ? "open" : "") + "><summary>查看逐条结果及原因</summary>" + details + "</details></section>";
   }
   function writeRecordSet(next, activeId) {
     if (loadFailure) throw new Error("原存储读取失败，已阻止覆盖；请先下载原始存储文件");
@@ -1020,8 +1217,8 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
     try {
       if (dirty && !persist(true)) throw new Error("当前表单尚未保存，请先导出本例备份，再处理导入");
       if (file.size > 20 * 1024 * 1024) throw new Error("文件超过 20MB，请分批导入");
-      const entries = C.inspectBackup(JSON.parse((await readBackupFile(file)).replace(/^\uFEFF/, "")));
-      pendingImport = { name: file.name, entries, preview: C.previewImport(records, entries), revision: recordRevision };
+      const { entries, format } = C.inspectImport(await readBackupFile(file), /\.csv$/i.test(file.name) ? "csv" : "json");
+      pendingImport = { name: file.name, entries, format, preview: C.previewImport(records, entries), revision: recordRevision };
       lastImportResult = null;
       manager();
       (_a = document.querySelector("#import-panel")) == null ? void 0 : _a.scrollIntoView({ block: "nearest" });
