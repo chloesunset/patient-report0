@@ -701,13 +701,54 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
   function matches(a, b) {
     return a.id === b.id || Boolean(a.subjectId.trim() && a.subjectId.trim() === b.subjectId.trim());
   }
+  function sameImportContent(a, b) {
+    const ignored = /* @__PURE__ */ new Set(["id", "createdAt", "updatedAt", "status", "importSource", "importHistory", "importIdentityHistory"]);
+    return [.../* @__PURE__ */ new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => !ignored.has(k)).every((k) => JSON.stringify(a[k]) === JSON.stringify(b[k]));
+  }
+  function importMatches(records, incoming) {
+    const previous = records.filter((r) => Array.isArray(r.importIdentityHistory) && r.importIdentityHistory.some((h) => h && h.originalId === incoming.id && h.originalSubjectId === incoming.subjectId && sameImportContent({ ...r, subjectId: incoming.subjectId }, incoming)));
+    return previous.length ? previous : records.filter((r) => matches(r, incoming));
+  }
+  function separateImportedRecord(incoming, reserved) {
+    const record = cloneData(incoming), ids = new Set(reserved.map((r) => r.id)), subjects = new Set(reserved.map((r) => r.subjectId.trim()).filter(Boolean));
+    do {
+      record.id = createRecord().id;
+    } while (ids.has(record.id));
+    const base = incoming.subjectId.trim() || "IC";
+    if (!incoming.subjectId.trim() || subjects.has(base)) {
+      let n = 2;
+      do {
+        record.subjectId = base.slice(0, 28) + "-" + n++;
+      } while (subjects.has(record.subjectId));
+    }
+    record.importIdentityHistory = [...Array.isArray(incoming.importIdentityHistory) ? incoming.importIdentityHistory : [], {
+      action: "append",
+      at: (/* @__PURE__ */ new Date()).toISOString(),
+      originalId: incoming.id,
+      originalSubjectId: incoming.subjectId,
+      assignedId: record.id,
+      assignedSubjectId: record.subjectId
+    }];
+    return record;
+  }
   function previewImport(existing, entries) {
-    const seen = [...existing];
+    const seen = [...existing], reserved = [...existing];
     return entries.map((entry) => {
       if (entry.error) return { ...entry, duplicate: false, matches: [] };
-      const found = seen.filter((r) => matches(r, entry.record));
-      if (!found.length) seen.push(entry.record);
-      return { ...entry, duplicate: found.length > 0, matches: found.map((r) => ({ id: r.id, subjectId: r.subjectId, name: r.name })) };
+      const found = importMatches(seen, entry.record);
+      if (!found.length) {
+        seen.push(entry.record);
+        reserved.push(entry.record);
+      }
+      const appendRecord = found.length ? separateImportedRecord(entry.record, [...reserved, ...entries.filter((e) => e !== entry && e.record).map((e) => e.record)]) : null;
+      if (appendRecord) reserved.push(appendRecord);
+      return {
+        ...entry,
+        duplicate: found.length > 0,
+        unchanged: found.length === 1 && (sameImportContent(found[0], entry.record) || !matches(found[0], entry.record)),
+        appendRecord,
+        matches: found.map((r) => ({ id: r.id, subjectId: r.subjectId, name: r.name, date: r.date }))
+      };
     });
   }
   function mergeRecords(local, incoming) {
@@ -753,7 +794,7 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
         details.push({ index: entry.index, label, status: "failed", reason: entry.error });
         continue;
       }
-      const incoming = cloneData(entry.record), found = records.filter((r) => matches(r, incoming));
+      const incoming = cloneData(entry.record), found = importMatches(records, incoming);
       if (!found.length) {
         records.push(incoming);
         added++;
@@ -762,15 +803,25 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
         continue;
       }
       duplicates++;
-      if (found.length > 1) {
-        failed++;
-        details.push({ index: entry.index, label, status: "failed", reason: "记录 ID 与患者编号分别匹配不同患者，不能自动覆盖或合并" });
-        continue;
-      }
       const choice = choices[entry.index] || "skip";
       if (choice === "skip") {
         skipped++;
         details.push({ index: entry.index, label, status: "skipped", reason: "按所选策略保留本地记录" });
+        continue;
+      }
+      if (choice === "append") {
+        const reserved = [...records, ...entries.filter((e) => e !== entry && e.record).map((e) => e.record)];
+        const planned = entry.appendRecord;
+        const separate = planned && !reserved.some((r) => matches(r, planned)) ? cloneData(planned) : separateImportedRecord(incoming, reserved);
+        records.push(separate);
+        added++;
+        appliedIds.push(separate.id);
+        details.push({ index: entry.index, label: separate.subjectId, status: "added", reason: "另存为新患者；原编号 " + (incoming.subjectId || "未填") + "，新编号 " + separate.subjectId + "；已有患者全部保留" });
+        continue;
+      }
+      if (found.length > 1) {
+        failed++;
+        details.push({ index: entry.index, label, status: "failed", reason: "记录 ID 与患者编号分别匹配不同患者，不能自动覆盖或合并" });
         continue;
       }
       if (!["overwrite", "merge"].includes(choice)) {
@@ -1149,7 +1200,7 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
     toast("本次初诊采集已完成，并保存到当前浏览器");
   }
   function manager() {
-    modal.innerHTML = '<div class="modal-head"><div><span class="eyebrow">PATIENT RECORDS</span><h2>患者记录</h2><p>仅显示当前浏览器中保存的记录</p></div><button class="icon-button" data-action="close" aria-label="关闭">'.concat(ico("close"), "</button></div>\n      ").concat(loadFailure ? note("旧存储读取失败。请先下载原始存储文件保存副本，再尝试导入有效备份。", "warning") + '<button class="button secondary" data-action="raw-backup">下载原始存储文件</button>' : "", '\n      <div class="manager-toolbar"><div class="search-input">').concat(ico("search"), '<input id="record-search" placeholder="搜索姓名或研究编号" aria-label="搜索患者"></div><button class="button primary small" data-action="new-modal">').concat(ico("plus"), ' 新建患者</button></div>\n      <div id="import-panel" aria-live="polite">').concat(importPanel(), '</div><div id="record-list" class="record-list"></div><div class="data-tools"><h3>导出与备份</h3><div><button class="button secondary small" data-action="export-all">').concat(ico("download"), ' 全部 CSV</button><button class="button secondary small" data-action="backup">').concat(ico("save"), ' 全部 JSON 备份</button><button class="button secondary small" data-action="backup-current">本例 JSON 备份</button><label class="button secondary small import-button">导入 CSV / JSON<input type="file" id="import-file" accept=".json,.csv,application/json,text/csv" ').concat(readingImport ? "disabled" : "", "></label></div><p>CSV 同步文件包含姓名、记录 ID、原始答案及完整记录，可在其他设备直接导入。JSON 备份同样保留完整记录。</p><p>支持直接导入 CSV、JSON 备份及由旧 CSV 转换的 JSON。导入前预览；重复编号或 ID 可逐条选择跳过、覆盖或合并，确认后才写入。覆盖和合并均保留两份原记录的导入历史，随 CSV 或 JSON 备份导出。</p></div>");
+    modal.innerHTML = '<div class="modal-head"><div><span class="eyebrow">PATIENT RECORDS</span><h2>患者记录</h2><p>当前浏览器已保存 <strong id="manager-record-count">'.concat(records.length, '</strong> 条患者记录</p></div><button class="icon-button" data-action="close" aria-label="关闭">').concat(ico("close"), "</button></div>\n      ").concat(loadFailure ? note("旧存储读取失败。请先下载原始存储文件保存副本，再尝试导入有效备份。", "warning") + '<button class="button secondary" data-action="raw-backup">下载原始存储文件</button>' : "", '\n      <div class="manager-toolbar"><div class="search-input">').concat(ico("search"), '<input id="record-search" placeholder="搜索姓名或研究编号" aria-label="搜索患者"></div><button class="button primary small" data-action="new-modal">').concat(ico("plus"), ' 新建患者</button></div>\n      <div id="import-panel" aria-live="polite">').concat(importPanel(), '</div><div id="record-list" class="record-list"></div><div class="data-tools"><h3>导出与备份</h3><div><button class="button secondary small" data-action="export-all">').concat(ico("download"), ' 全部 CSV</button><button class="button secondary small" data-action="backup">').concat(ico("save"), ' 全部 JSON 备份</button><button class="button secondary small" data-action="backup-current">本例 JSON 备份</button><label class="button secondary small import-button">导入 CSV / JSON<input type="file" id="import-file" accept=".json,.csv,application/json,text/csv" ').concat(readingImport ? "disabled" : "", "></label></div><p>CSV 同步文件包含姓名、记录 ID、原始答案及完整记录，可在其他设备直接导入。JSON 备份同样保留完整记录。</p><p>支持直接导入 CSV、JSON 备份及由旧 CSV 转换的 JSON。导入前预览；重复编号或 ID 可另存新患者，或逐条选择跳过、覆盖或合并，确认后才写入。覆盖和合并均保留两份原记录的导入历史，随 CSV 或 JSON 备份导出。</p></div>");
     renderRecordList("");
     if (!modal.open) modal.showModal();
   }
@@ -1171,11 +1222,12 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
       const rows = p.preview.map((e) => {
         var _a, _b;
         const label = ((_a = e.record) == null ? void 0 : _a.subjectId) || e.subjectId || "编号未填";
-        const message = e.error ? e.error : e.matches.length > 1 ? "ID 与编号分别匹配不同患者，无法自动处理" : e.duplicate ? "重复记录：" + e.matches.map((r2) => r2.subjectId || r2.id).join("、") : "新记录，将导入文件中可恢复的内容";
-        const choice = !e.error && e.duplicate && e.matches.length === 1 ? '<select aria-label="第' + (e.index + 1) + '条重复记录处理方式" data-import-choice="' + e.index + '"><option value="skip">跳过：保留本地</option><option value="overwrite">覆盖：使用导入内容，保留原记录历史</option><option value="merge">合并：仅补充空白，保留冲突历史</option></select>' : "";
+        const message = e.error ? e.error : e.duplicate ? (e.unchanged ? "内容相同，疑似重复导入，默认跳过；若确属另一患者，可另存。" : "编号或 ID 冲突，请核对：") + " 本地：" + e.matches.map((r2) => (r2.subjectId || r2.id) + " " + (r2.name || "未填姓名") + " " + (r2.date || "")).join("、") : "新患者，将追加保存，已有患者保留";
+        const defaultChoice = p.format !== "backup" && !e.unchanged ? "append" : "skip";
+        const choice = !e.error && e.duplicate ? '<select aria-label="第' + (e.index + 1) + '条重复记录处理方式" data-import-choice="' + e.index + '"><option value="append"' + (defaultChoice === "append" ? " selected" : "") + ">另存新患者：" + esc(e.appendRecord.subjectId) + '（保留已有患者）</option><option value="skip"' + (defaultChoice === "skip" ? " selected" : "") + ">跳过：保留本地</option>" + (e.matches.length === 1 ? '<option value="overwrite">覆盖此条本地记录（需再次确认）</option><option value="merge">合并同一患者：仅补充空白</option>' : "") + "</select>" : "";
         return '<div class="import-entry"><div><strong>第 ' + (e.index + 1) + " 条 · " + esc(label) + " " + esc(((_b = e.record) == null ? void 0 : _b.name) || "") + "</strong><small>" + esc(message) + "</small>" + importWarnings(e) + "</div>" + choice + "</div>";
       }).join("");
-      return '<section class="import-review"><h3>导入预览：' + esc(p.name) + "</h3><p>共 " + p.entries.length + " 条，重复 " + duplicateCount + " 条，校验失败 " + failed + " 条。请选择处理方式后确认；取消不会改动本地记录。</p>" + tableNotice + '<p>合并仅补充空白，已填且不同的值沿用本地；零分和“未评”不视为空白。两份原始内容会保存在导入历史中，避免不同日期的评估被混淆。</p><div class="import-entry-list">' + rows + '</div><div class="import-actions"><button class="button secondary small" data-action="cancel-import">取消</button><button class="button primary small" data-action="confirm-import">确认导入</button></div></section>';
+      return '<section class="import-review"><h3>导入预览：' + esc(p.name) + "</h3><p>共 " + p.entries.length + " 条；本地已有 " + records.length + " 条，新患者将追加保存。文件中重复 " + duplicateCount + " 条，校验失败 " + failed + " 条。请选择处理方式后确认；取消不会改动本地记录。</p>" + tableNotice + '<p>合并仅补充空白，已填且不同的值沿用本地；零分和“未评”不视为空白。两份原始内容会保存在导入历史中，避免不同日期的评估被混淆。</p><div class="import-entry-list">' + rows + '</div><div class="import-actions"><button class="button secondary small" data-action="cancel-import">取消</button><button class="button primary small" data-action="confirm-import">确认导入</button></div></section>';
     }
     if (!lastImportResult) return "";
     const r = lastImportResult, labels = { added: "新增", overwritten: "已覆盖", merged: "已合并", skipped: "已跳过", failed: "失败" };
@@ -1187,7 +1239,7 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
       var _a;
       return "<div><p>第 " + (e.index + 1) + " 条 · " + esc(e.label) + "：" + labels[e.status] + (e.reason ? " — " + esc(e.reason) : "") + (((_a = e.conflicts) == null ? void 0 : _a.length) ? "；保留本地值的冲突字段：" + esc(e.conflicts.join("、")) + "（两份原值已存入历史）" : "") + "</p>" + importWarnings(e) + "</div>";
     }).join("");
-    return '<section class="import-result" role="status"><h3>导入结果：' + esc(r.name) + "</h3><p>成功 " + r.success + " 条（新增 " + r.added + "、覆盖 " + r.overwritten + "、合并 " + r.merged + "）；重复 " + r.duplicates + " 条；跳过 " + r.skipped + " 条；失败 " + r.failed + " 条。</p>" + (hasWarnings ? "<p>部分恢复内容需要核对，请查看下方恢复提示。建议补齐后导出 CSV 或 JSON 备份。</p>" : "") + (r.error ? '<p class="import-failure">' + esc(r.error) + "</p>" : "") + "<details " + (r.failed || hasWarnings ? "open" : "") + "><summary>查看逐条结果及原因</summary>" + details + "</details></section>";
+    return '<section class="import-result" role="status"><h3>导入结果：' + esc(r.name) + "</h3><p>成功 " + r.success + " 条（新增 " + r.added + "、覆盖 " + r.overwritten + "、合并 " + r.merged + "）；重复 " + r.duplicates + " 条；跳过 " + r.skipped + " 条；失败 " + r.failed + " 条。</p>" + (r.beforeCount !== void 0 ? '<p class="import-count-summary">导入前 ' + r.beforeCount + " 条 → 现在共 " + r.afterCount + " 条患者记录。下方列表可打开任意患者。</p>" : "") + (hasWarnings ? "<p>部分恢复内容需要核对，请查看下方恢复提示。建议补齐后导出 CSV 或 JSON 备份。</p>" : "") + (r.error ? '<p class="import-failure">' + esc(r.error) + "</p>" : "") + "<details " + (r.failed || hasWarnings ? "open" : "") + "><summary>查看逐条结果及原因</summary>" + details + "</details></section>";
   }
   function writeRecordSet(next, activeId) {
     if (loadFailure) throw new Error("原存储读取失败，已阻止覆盖；请先下载原始存储文件");
@@ -1239,8 +1291,11 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
     document.querySelectorAll("[data-import-choice]").forEach((el) => {
       choices[el.dataset.importChoice] = el.value;
     });
-    const result = C.applyImport(records, p.entries, choices);
+    const overwriteCount = Object.values(choices).filter((value) => value === "overwrite").length;
+    if (overwriteCount && !window.confirm("你选择覆盖 " + overwriteCount + " 条已有患者记录，原表单将被导入内容替换。若是另一位患者，请取消后选择“另存新患者”。确认继续覆盖？")) return;
+    const result = C.applyImport(records, p.preview, choices);
     result.name = p.name;
+    result.beforeCount = records.length;
     try {
       if (recordRevision !== p.revision) throw new Error("预览后本地记录发生变化，请重新选择文件核对");
       if (result.success) {
@@ -1261,6 +1316,7 @@ dialog:not([open]){display:none}.dialog-fallback[open]{display:block;position:fi
       result.merged = 0;
       result.error = reason;
     }
+    result.afterCount = records.length;
     pendingImport = null;
     lastImportResult = result;
     render();
